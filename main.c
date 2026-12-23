@@ -187,8 +187,8 @@ static void surface_frame_handle_done(void *data, struct wl_callback *callback,
 		wl_callback_add_listener(callback, &surface_frame_listener, surface);
 		surface->frame_pending = true;
 
-		render_frame(surface);
 		surface->dirty = false;
+		render_frame(surface);
 	}
 }
 
@@ -492,6 +492,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		LO_FONT_SIZE,
 		LO_IND_IDLE_VISIBLE,
 		LO_IND_RADIUS,
+		LO_IND_STYLE,
 		LO_IND_X_POSITION,
 		LO_IND_Y_POSITION,
 		LO_IND_THICKNESS,
@@ -550,6 +551,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		{"font-size", required_argument, NULL, LO_FONT_SIZE},
 		{"indicator-idle-visible", no_argument, NULL, LO_IND_IDLE_VISIBLE},
 		{"indicator-radius", required_argument, NULL, LO_IND_RADIUS},
+		{"indicator-style", required_argument, NULL, LO_IND_STYLE},
 		{"indicator-thickness", required_argument, NULL, LO_IND_THICKNESS},
 		{"indicator-x-position", required_argument, NULL, LO_IND_X_POSITION},
 		{"indicator-y-position", required_argument, NULL, LO_IND_Y_POSITION},
@@ -636,6 +638,8 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 			"Sets the indicator to show even if idle.\n"
 		"  --indicator-radius <radius>      "
 			"Sets the indicator radius.\n"
+		"  --indicator-style <style>        "
+			"Indicator style: ring, classic.\n"
 		"  --indicator-thickness <thick>    "
 			"Sets the indicator thickness.\n"
 		"  --indicator-x-position <x>       "
@@ -844,6 +848,18 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		case LO_IND_RADIUS:
 			if (state) {
 				state->args.radius = strtol(optarg, NULL, 0);
+			}
+			break;
+		case LO_IND_STYLE:
+			if (state) {
+				if (strcmp(optarg, "ring") == 0) {
+					state->args.indicator_style = INDICATOR_STYLE_RING;
+				} else if (strcmp(optarg, "classic") == 0) {
+					state->args.indicator_style = INDICATOR_STYLE_CLASSIC;
+				} else {
+					swaylock_log(LOG_ERROR, "Unsupported indicator style: %s", optarg);
+					return 1;
+				}
 			}
 			break;
 		case LO_IND_THICKNESS:
@@ -1087,6 +1103,7 @@ static void comm_in(int fd, short mask, void *data) {
 		state.run_display = false;
 	} else {
 		state.auth_state = AUTH_STATE_INVALID;
+		start_shake(&state);
 		schedule_auth_idle(&state);
 		++state.failed_attempts;
 		damage_state(&state);
@@ -1143,6 +1160,7 @@ int main(int argc, char **argv) {
 	state.failed_attempts = 0;
 	state.args = (struct swaylock_args){
 		.mode = BACKGROUND_MODE_FILL,
+		.indicator_style = INDICATOR_STYLE_RING,
 		.font = strdup("sans-serif"),
 		.font_size = 0,
 		.radius = 50,

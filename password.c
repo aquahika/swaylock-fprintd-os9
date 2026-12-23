@@ -26,6 +26,15 @@ void clear_password_buffer(struct swaylock_password *pw) {
 	pw->len = 0;
 }
 
+size_t password_chars(const struct swaylock_password *pw) {
+	size_t chars = 0;
+	for (size_t i = 0; i < pw->len; ++i) {
+		// Skip UTF-8 continuation bytes
+		chars += (pw->buffer[i] & 0xc0) != 0x80;
+	}
+	return chars;
+}
+
 static bool backspace(struct swaylock_password *pw) {
 	if (pw->len != 0) {
 		pw->len -= utf8_last_size(pw->buffer);
@@ -117,8 +126,11 @@ static void submit_password(struct swaylock_state *state) {
 	cancel_password_clear(state);
 	cancel_input_idle(state);
 
+	// write_comm_request clears the buffer
+	state->submitted_chars = password_chars(&state->password);
 	if (!write_comm_request(&state->password)) {
 		state->auth_state = AUTH_STATE_INVALID;
+		start_shake(state);
 		schedule_auth_idle(state);
 	}
 

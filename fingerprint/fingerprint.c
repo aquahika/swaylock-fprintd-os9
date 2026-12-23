@@ -118,6 +118,10 @@ static void verify_result(GObject *object, const char *result, gboolean done, vo
 
 	if(state->match) {
 		display_message(state, "Fingerprint OK");
+	} else if (g_str_equal (result, "verify-no-match")) {
+		display_message(state, "No match");
+		state->sw_state->auth_state = AUTH_STATE_FINGERPRINT_INVALID;
+		start_shake(state->sw_state);
 	} else {
 		display_message(state, "Retry");
 	}

@@ -105,6 +105,14 @@ Locks your Wayland session.
 *--indicator-radius* <radius>
 	Sets the indicator radius. The default value is 50.
 
+*--indicator-style* <style>
+	Sets the indicator style: _ring_ (the default) or _classic_, a retro 1990s
+	desktop-style dialog with one dot per typed character, which shakes when
+	authentication fails. The _classic_ dialog is always shown, centered and
+	without text. It uses only _--ring-wrong-color_ and, with
+	_--indicator-caps-lock_, _--ring-caps-lock-color_; the other indicator options
+	have no effect on it.
+
 *--indicator-thickness* <thickness>
 	Sets the indicator thickness. The default value is 10.
 

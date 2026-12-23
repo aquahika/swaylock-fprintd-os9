@@ -1,10 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdlib.h>
+#include <time.h>
 #include <wayland-client.h>
 #include "cairo.h"
 #include "background-image.h"
 #include "swaylock.h"
 #include "log.h"
+#include "loop.h"
 
 #define M_PI 3.14159265358979323846
 const float TYPE_INDICATOR_RANGE = M_PI / 3.0f;
@@ -16,7 +19,8 @@ static void set_color_for_state(cairo_t *cairo, struct swaylock_state *state,
 		cairo_set_source_u32(cairo, colorset->cleared);
 	} else if (state->auth_state == AUTH_STATE_VALIDATING) {
 		cairo_set_source_u32(cairo, colorset->verifying);
-	} else if (state->auth_state == AUTH_STATE_INVALID) {
+	} else if (state->auth_state == AUTH_STATE_INVALID ||
+			state->auth_state == AUTH_STATE_FINGERPRINT_INVALID) {
 		cairo_set_source_u32(cairo, colorset->wrong);
 	} else {
 		if (state->xkb.caps_lock && state->args.show_caps_lock_indicator) {
@@ -99,8 +103,193 @@ static void configure_font_drawing(cairo_t *cairo, struct swaylock_state *state,
 	cairo_font_options_destroy(fo);
 }
 
+static void commit_indicator(struct swaylock_surface *surface,
+		struct pool_buffer *buffer, int subsurf_xpos, int subsurf_ypos) {
+	wl_subsurface_set_position(surface->subsurface, subsurf_xpos, subsurf_ypos);
+
+	wl_surface_set_buffer_scale(surface->child, surface->scale);
+	wl_surface_attach(surface->child, buffer->buffer, 0, 0);
+	wl_surface_damage_buffer(surface->child, 0, 0, INT32_MAX, INT32_MAX);
+	wl_surface_commit(surface->child);
+
+	wl_surface_commit(surface->surface);
+}
+
+#define SHAKE_MS 480
+#define SHAKE_STEP_MS 16
+
+static void shake_step(void *data) {
+	struct swaylock_state *state = data;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	if (state->shake_start == 0) {
+		state->shake_start = now;
+	}
+
+	double t = (double)(now - state->shake_start) / SHAKE_MS;
+	if (t < 1) {
+		state->shake_offset = lround(10 * sin(2 * M_PI * 4 * t) * (1 - t) * (1 - t));
+		state->shake_timer = loop_add_timer(state->eventloop, SHAKE_STEP_MS,
+			shake_step, state);
+	} else {
+		state->shake_offset = 0;
+		state->shake_timer = NULL;
+	}
+	damage_state(state);
+}
+
+void start_shake(struct swaylock_state *state) {
+	if (state->args.indicator_style != INDICATOR_STYLE_CLASSIC) {
+		return;
+	}
+	if (state->shake_timer) {
+		loop_remove_timer(state->eventloop, state->shake_timer);
+	}
+	// The clock starts at the first step: the fingerprint code blocks on D-Bus
+	// right after a failed match, which would otherwise eat the animation
+	state->shake_start = 0;
+	state->shake_timer = loop_add_timer(state->eventloop, SHAKE_STEP_MS,
+		shake_step, state);
+}
+
+// Fills the pixels from (x1, y1) to (x2, y2), both inclusive
+static void fill_px(cairo_t *cairo, uint32_t color, int x1, int y1, int x2, int y2) {
+	cairo_set_source_u32(cairo, color);
+	cairo_rectangle(cairo, x1, y1, x2 - x1 + 1, y2 - y1 + 1);
+	cairo_fill(cairo);
+}
+
+// Outlines the same area, drawing every pixel once as colors may be translucent
+static void outline_px(cairo_t *cairo, uint32_t color, int x1, int y1, int x2, int y2) {
+	fill_px(cairo, color, x1, y1, x2, y1);
+	fill_px(cairo, color, x1, y2, x2, y2);
+	fill_px(cairo, color, x1, y1 + 1, x1, y2 - 1);
+	fill_px(cairo, color, x2, y1 + 1, x2, y2 - 1);
+}
+
+#define BLACK 0x000000FF
+#define WHITE 0xFFFFFFFF
+#define DW 300 // dialog size
+#define DH 96
+#define FX 64 // password field
+#define FY 44
+#define FW 214
+#define FH 24
+#define MAX_DOTS ((FW - 13 - 5) / 12 + 1)
+
+static void draw_classic(cairo_t *cairo, struct swaylock_state *state) {
+	// Shadow, body and bevel
+	fill_px(cairo, 0x00000066, 2, 2, DW + 1, DH + 1);
+	fill_px(cairo, 0xDDDDDDFF, 0, 0, DW - 1, DH - 1);
+	outline_px(cairo, BLACK, 0, 0, DW - 1, DH - 1);
+	fill_px(cairo, WHITE, 1, 1, DW - 2, 1);
+	fill_px(cairo, WHITE, 1, 1, 1, DH - 2);
+	fill_px(cairo, 0x888888FF, 2, DH - 2, DW - 2, DH - 2);
+	fill_px(cairo, 0x888888FF, DW - 2, 2, DW - 2, DH - 2);
+
+	// Title bar
+	for (int y = 5; y <= 16; ++y) {
+		fill_px(cairo, y % 2 ? 0xDDDDDDFF : 0xAAAAAAFF, 28, y, DW - 5, y);
+	}
+	fill_px(cairo, 0xCCCCCCFF, 9, 5, 20, 16);
+	outline_px(cairo, BLACK, 9, 5, 20, 16);
+	fill_px(cairo, WHITE, 10, 6, 19, 6);
+	fill_px(cairo, WHITE, 10, 6, 10, 15);
+	fill_px(cairo, 0x999999FF, 11, 15, 19, 15);
+	fill_px(cairo, 0x999999FF, 19, 7, 19, 15);
+	fill_px(cairo, 0x888888FF, 2, 21, DW - 3, 21);
+	fill_px(cairo, WHITE, 2, 22, DW - 3, 22);
+
+	// Padlock
+	cairo_save(cairo);
+	cairo_translate(cairo, 18, 40);
+	fill_px(cairo, BLACK, 12, 3, 19, 4);
+	fill_px(cairo, BLACK, 10, 5, 11, 6);
+	fill_px(cairo, BLACK, 20, 5, 21, 6);
+	fill_px(cairo, BLACK, 9, 6, 11, 14);
+	fill_px(cairo, BLACK, 20, 6, 22, 14);
+	fill_px(cairo, BLACK, 11, 4, 11, 4);
+	fill_px(cairo, BLACK, 20, 4, 20, 4);
+	fill_px(cairo, 0xEEEEEEFF, 5, 14, 26, 29);
+	outline_px(cairo, BLACK, 5, 14, 26, 29);
+	fill_px(cairo, WHITE, 6, 15, 25, 15);
+	fill_px(cairo, WHITE, 6, 15, 6, 28);
+	fill_px(cairo, 0xAAAAAAFF, 7, 28, 25, 28);
+	fill_px(cairo, 0xAAAAAAFF, 25, 16, 25, 28);
+	fill_px(cairo, BLACK, 14, 18, 17, 21);
+	fill_px(cairo, BLACK, 15, 21, 16, 25);
+	cairo_restore(cairo);
+
+	// Password field
+	bool wrong = state->auth_state == AUTH_STATE_INVALID ||
+		state->auth_state == AUTH_STATE_FINGERPRINT_INVALID;
+	uint32_t border = BLACK;
+	if (wrong) {
+		border = state->args.colors.ring.wrong;
+	} else if (state->xkb.caps_lock && state->args.show_caps_lock_indicator) {
+		border = state->args.colors.ring.caps_lock;
+	}
+	fill_px(cairo, 0x888888FF, FX, FY, FX + FW, FY);
+	fill_px(cairo, 0x888888FF, FX, FY, FX, FY + FH);
+	fill_px(cairo, WHITE, FX + 1, FY + FH, FX + FW, FY + FH);
+	fill_px(cairo, WHITE, FX + FW, FY + 1, FX + FW, FY + FH);
+	fill_px(cairo, wrong ? 0xFFF0EFFF : WHITE,
+		FX + 1, FY + 1, FX + FW - 1, FY + FH - 1);
+	outline_px(cairo, border, FX + 1, FY + 1, FX + FW - 1, FY + FH - 1);
+	if (wrong) {
+		outline_px(cairo, border, FX + 2, FY + 2, FX + FW - 2, FY + FH - 2);
+	}
+
+	// One dot per character
+	bool validating = state->auth_state == AUTH_STATE_VALIDATING;
+	size_t dots = validating ? state->submitted_chars :
+		password_chars(&state->password);
+	cairo_set_antialias(cairo, CAIRO_ANTIALIAS_BEST);
+	cairo_set_source_u32(cairo, validating ? 0x888888FF : BLACK);
+	for (size_t i = 0; i < dots && i < MAX_DOTS; ++i) {
+		cairo_arc(cairo, FX + 13 + i * 12 + 0.5, FY + 12 + 0.5, 3, 0, 2 * M_PI);
+		cairo_fill(cairo);
+	}
+}
+
+static void render_frame_classic(struct swaylock_surface *surface) {
+	struct swaylock_state *state = surface->state;
+	struct pool_buffer *buffer = get_next_buffer(state->shm,
+			surface->indicator_buffers,
+			(DW + 2) * surface->scale, (DH + 2) * surface->scale);
+	if (buffer == NULL) {
+		// Commit the pending frame callback and retry then, as otherwise it
+		// would never fire and the dialog would stop updating
+		damage_surface(surface);
+		wl_surface_commit(surface->surface);
+		return;
+	}
+
+	cairo_t *cairo = buffer->cairo;
+	cairo_identity_matrix(cairo);
+	cairo_save(cairo);
+	cairo_set_source_rgba(cairo, 0, 0, 0, 0);
+	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
+	cairo_paint(cairo);
+	cairo_restore(cairo);
+
+	cairo_set_antialias(cairo, CAIRO_ANTIALIAS_NONE);
+	cairo_scale(cairo, surface->scale, surface->scale);
+	draw_classic(cairo, state);
+
+	commit_indicator(surface, buffer,
+		(int)surface->width / 2 - DW / 2 + state->shake_offset,
+		(int)surface->height / 2 - DH / 2);
+}
+
 void render_frame(struct swaylock_surface *surface) {
 	struct swaylock_state *state = surface->state;
+
+	if (state->args.indicator_style == INDICATOR_STYLE_CLASSIC) {
+		render_frame_classic(surface);
+		return;
+	}
 
 	// First, compute the text that will be drawn, if any, since this
 	// determines the size/positioning of the surface
@@ -120,7 +309,8 @@ void render_frame(struct swaylock_surface *surface) {
 			text = "Cleared";
 		} else if (state->auth_state == AUTH_STATE_VALIDATING) {
 			text = "Verifying";
-		} else if (state->auth_state == AUTH_STATE_FINGERPRINT) {
+		} else if (state->auth_state == AUTH_STATE_FINGERPRINT ||
+				state->auth_state == AUTH_STATE_FINGERPRINT_INVALID) {
 			text = state->fingerprint_msg;
 		} else if (state->auth_state == AUTH_STATE_INVALID) {
 			text = "Wrong";
@@ -161,6 +351,10 @@ void render_frame(struct swaylock_surface *surface) {
 	int buffer_diameter = (arc_radius + arc_thickness) * 2;
 	int buffer_width = buffer_diameter;
 	int buffer_height = buffer_diameter;
+	// The message goes below the ring's outer edge, the layout box below that
+	int text_gap = 16 * surface->scale;
+	int text_top = buffer_diameter - arc_thickness / 2 + text_gap;
+	double layout_top = buffer_diameter;
 
 	if (text || layout_text) {
 		cairo_set_antialias(state->test_cairo, CAIRO_ANTIALIAS_BEST);
@@ -168,7 +362,11 @@ void render_frame(struct swaylock_surface *surface) {
 
 		if (text) {
 			cairo_text_extents_t extents;
+			cairo_font_extents_t fe;
 			cairo_text_extents(state->test_cairo, text, &extents);
+			cairo_font_extents(state->test_cairo, &fe);
+			buffer_height += text_gap + fe.height;
+			layout_top = text_top + fe.height;
 			if (buffer_width < extents.width) {
 				buffer_width = extents.width;
 			}
@@ -259,8 +457,7 @@ void render_frame(struct swaylock_surface *surface) {
 			cairo_font_extents(cairo, &fe);
 			x = (buffer_width / 2) -
 				(extents.width / 2 + extents.x_bearing);
-			y = (buffer_diameter / 2) +
-				(fe.height / 2 - fe.descent);
+			y = text_top + fe.ascent;
 
 			cairo_move_to(cairo, x, y);
 			cairo_show_text(cairo, text);
@@ -324,7 +521,7 @@ void render_frame(struct swaylock_surface *surface) {
 			cairo_font_extents(cairo, &fe);
 			// upper left coordinates for box
 			x = (buffer_width / 2) - (extents.width / 2) - box_padding;
-			y = buffer_diameter;
+			y = layout_top;
 
 			// background box
 			cairo_rectangle(cairo, x, y,
@@ -346,13 +543,5 @@ void render_frame(struct swaylock_surface *surface) {
 		}
 	}
 
-	// Send Wayland requests
-	wl_subsurface_set_position(surface->subsurface, subsurf_xpos, subsurf_ypos);
-
-	wl_surface_set_buffer_scale(surface->child, surface->scale);
-	wl_surface_attach(surface->child, buffer->buffer, 0, 0);
-	wl_surface_damage_buffer(surface->child, 0, 0, INT32_MAX, INT32_MAX);
-	wl_surface_commit(surface->child);
-
-	wl_surface_commit(surface->surface);
+	commit_indicator(surface, buffer, subsurf_xpos, subsurf_ypos);
 }

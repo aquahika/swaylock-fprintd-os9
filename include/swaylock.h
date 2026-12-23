@@ -14,6 +14,7 @@ enum auth_state {
 	AUTH_STATE_FINGERPRINT, // idle but listening for fingerprint
 	AUTH_STATE_VALIDATING, // currently validating password
 	AUTH_STATE_INVALID, // displaying message: password was wrong
+	AUTH_STATE_FINGERPRINT_INVALID, // displaying message: fingerprint did not match
 };
 
 // Indicator state: status of password buffer / typing letters
@@ -23,6 +24,11 @@ enum input_state {
 	INPUT_STATE_LETTER, // pressed a key that input a letter
 	INPUT_STATE_BACKSPACE, // pressed backspace and removed a letter
 	INPUT_STATE_NEUTRAL, // pressed a key (like Ctrl) that did nothing
+};
+
+enum indicator_style {
+	INDICATOR_STYLE_RING,
+	INDICATOR_STYLE_CLASSIC, // retro 1990s desktop-style dialog
 };
 
 struct swaylock_colorset {
@@ -52,6 +58,7 @@ struct swaylock_colors {
 struct swaylock_args {
 	struct swaylock_colors colors;
 	enum background_mode mode;
+	enum indicator_style indicator_style;
 	char *font;
 	uint32_t font_size;
 	uint32_t radius;
@@ -84,6 +91,9 @@ struct swaylock_state {
 	struct loop_timer *input_idle_timer; // timer to reset input state to IDLE
 	struct loop_timer *auth_idle_timer; // timer to stop displaying AUTH_STATE_INVALID
 	struct loop_timer *clear_password_timer;  // clears the password buffer
+	struct loop_timer *shake_timer; // next step of the classic shake
+	int64_t shake_start; // CLOCK_MONOTONIC ms; 0 until the first step
+	int shake_offset; // logical px
 	struct wl_display *display;
 	struct wl_compositor *compositor;
 	struct wl_subcompositor *subcompositor;
@@ -92,6 +102,7 @@ struct swaylock_state {
 	struct wl_list images;
 	struct swaylock_args args;
 	struct swaylock_password password;
+	size_t submitted_chars; // length of the password being validated
 	struct swaylock_xkb xkb;
 	cairo_surface_t *test_surface;
 	cairo_t *test_cairo; // used to estimate font/text sizes
@@ -138,9 +149,11 @@ void swaylock_handle_key(struct swaylock_state *state,
 		xkb_keysym_t keysym, uint32_t codepoint);
 void render_frame_background(struct swaylock_surface *surface);
 void render_frame(struct swaylock_surface *surface);
+void start_shake(struct swaylock_state *state);
 void damage_surface(struct swaylock_surface *surface);
 void damage_state(struct swaylock_state *state);
 void clear_password_buffer(struct swaylock_password *pw);
+size_t password_chars(const struct swaylock_password *pw);
 void schedule_auth_idle(struct swaylock_state *state);
 
 void initialize_pw_backend(int argc, char **argv);
