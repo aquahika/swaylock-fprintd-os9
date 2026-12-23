@@ -23,10 +23,11 @@
 #include "fingerprint/fprintd-dbus.h"
 
 struct FingerprintState {
-	GError	*error;
 	gboolean started;
 	gboolean completed;
 	gboolean match;
+	int failures; // errors since the last successful VerifyStart
+	gint64 next_open; // monotonic time in us, limits the rate of retries
 
 	char status[128];
 
