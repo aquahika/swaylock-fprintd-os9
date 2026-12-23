@@ -29,6 +29,10 @@
 #include "fingerprint.h"
 #include "log.h"
 
+// Limit for the D-Bus calls that block the event loop
+#define CALL_TIMEOUT_MS 1000
+#define RETRY_INTERVAL_US G_USEC_PER_SEC
+
 static void display_message(struct FingerprintState *state, const char *fmt, ...) {
 	va_list(args);
 	va_start(args, fmt);
@@ -41,66 +45,99 @@ static void display_message(struct FingerprintState *state, const char *fmt, ...
 	schedule_auth_idle(state->sw_state);
 }
 
+// Only the first of a series of failures is shown, as retries follow each other
+static void report_error(struct FingerprintState *state, const char *what, GError *error) {
+	swaylock_log(state->failures == 0 ? LOG_ERROR : LOG_DEBUG, "%s: %s", what, error->message);
+	if (state->failures++ == 0) {
+		display_message(state, "Fingerprint error");
+	}
+}
+
 static void create_manager(struct FingerprintState *state) {
 	g_autoptr(GError) error = NULL;
-	state->connection = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, &error);
-	if (state->connection == NULL) {
-		swaylock_log(LOG_ERROR, "Failed to connect to session bus: %s", error->message);
-		display_message(state, "Fingerprint error");
-		return;
-	}
-
 	state->manager = fprint_dbus_manager_proxy_new_sync(
 		state->connection,
-		G_DBUS_PROXY_FLAGS_NONE,
+		G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES |
+			G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START_AT_CONSTRUCTION,
 		"net.reactivated.Fprint",
 		"/net/reactivated/Fprint/Manager",
 		NULL, &error);
 	if (state->manager == NULL) {
-		swaylock_log(LOG_ERROR, "Failed to get Fprintd manager: %s", error->message);
-		display_message(state, "Fingerprint error");
+		report_error(state, "Failed to get Fprintd manager", error);
 		return;
 	}
+	g_dbus_proxy_set_default_timeout(G_DBUS_PROXY(state->manager), CALL_TIMEOUT_MS);
 
 	swaylock_log(LOG_DEBUG, "FPrint manager created");
 }
 
+static void proxy_signal_cb(GDBusProxy *proxy, const gchar *sender_name,
+	const gchar *signal_name, GVariant *parameters, gpointer user_data);
+static void claimed_cb(GObject *obj, GAsyncResult *res, gpointer user_data);
+
+static void call_no_reply(FprintDBusDevice *device, const char *method) {
+	g_dbus_proxy_call(G_DBUS_PROXY(device), method, NULL,
+		G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL, NULL);
+}
+
+static void close_device(struct FingerprintState *state) {
+	if (state->device == NULL) {
+		return;
+	}
+
+	g_signal_handlers_disconnect_by_func(state->device, proxy_signal_cb, state);
+	call_no_reply(state->device, "VerifyStop");
+	call_no_reply(state->device, "Release");
+	g_clear_object(&state->device);
+	state->started = state->completed = state->match = FALSE;
+	state->next_open = g_get_monotonic_time() + RETRY_INTERVAL_US;
+}
+
+// Drops the session, fingerprint_verify() then opens a new one
+static void reset_session(struct FingerprintState *state, const char *reason) {
+	// Without a device it is being retried already, and a match must not be lost
+	if (state->device == NULL || (state->completed && state->match)) {
+		return;
+	}
+
+	swaylock_log(state->failures > 1 ? LOG_DEBUG : LOG_INFO,
+		"Fingerprint session reset: %s", reason);
+	close_device(state);
+}
+
 static void open_device(struct FingerprintState *state) {
-	state->device = NULL;
-	g_autoptr(FprintDBusDevice) dev = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree char *path = NULL;
 	if (!fprint_dbus_manager_call_get_default_device_sync(state->manager, &path, NULL, &error)) {
-		swaylock_log(LOG_ERROR, "Impossible to verify: %s", error->message);
-		display_message(state, "Fingerprint error");
+		report_error(state, "Impossible to verify", error);
 		return;
 	}
 
 	swaylock_log(LOG_DEBUG, "Fingerprint: using device %s", path);
-	dev = fprint_dbus_device_proxy_new_sync(
+	state->device = fprint_dbus_device_proxy_new_sync(
 		state->connection,
-		G_DBUS_PROXY_FLAGS_NONE,
+		G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES |
+			G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START_AT_CONSTRUCTION,
 		"net.reactivated.Fprint",
 		path, NULL, &error);
-	if (error) {
-		swaylock_log(LOG_ERROR, "failed to connect to device: %s", error->message);
-		display_message(state, "Fingerprint error");
+	if (state->device == NULL) {
+		report_error(state, "failed to connect to device", error);
 		return;
 	}
 
-	if (!fprint_dbus_device_call_claim_sync(dev, "", NULL, &error)) {
-		// we need to wait while device can be claimed
-		swaylock_log(LOG_DEBUG, "failed to claim the device: %s(%d)", error->message, error->code);
-		return;
-	}
-
-	swaylock_log(LOG_DEBUG, "FPrint device opened %s", path);
-	state->device = g_steal_pointer (&dev);
+	g_signal_connect(state->device, "g-signal", G_CALLBACK(proxy_signal_cb), state);
+	// Claiming opens the sensor, which can take long: do not wait for it
+	fprint_dbus_device_call_claim(state->device, "", NULL, claimed_cb, state);
 }
 
 static void verify_result(GObject *object, const char *result, gboolean done, void *user_data) {
 	struct FingerprintState *state = user_data;
 	swaylock_log(LOG_INFO, "Verify result: %s (%s)", result, done ? "done" : "not done");
+	if (g_str_equal (result, "verify-disconnected")) {
+		reset_session(state, "disconnected");
+		return;
+	}
+
 	state->match = g_str_equal (result, "verify-match");
 	if (g_str_equal (result, "verify-retry-scan")) {
 		display_message(state, "Retry");
@@ -124,21 +161,33 @@ static void verify_result(GObject *object, const char *result, gboolean done, vo
 
 	state->completed = TRUE;
 	g_autoptr(GError) error = NULL;
-	if (!fprint_dbus_device_call_verify_stop_sync(state->device, NULL, &error)) {
-		swaylock_log(LOG_ERROR, "VerifyStop failed: %s", error->message);
-		display_message(state, "Fingerprint error");
-		return;
+	g_autoptr(GVariant) reply = g_dbus_proxy_call_sync(G_DBUS_PROXY(state->device),
+		"VerifyStop", NULL, G_DBUS_CALL_FLAGS_NONE, CALL_TIMEOUT_MS, NULL, &error);
+	if (reply == NULL) {
+		if (!state->match) {
+			report_error(state, "VerifyStop failed", error);
+		}
+		reset_session(state, "error");
 	}
 }
 
 static void verify_started_cb(GObject *obj, GAsyncResult *res, gpointer user_data) {
 	struct FingerprintState *state = user_data;
-	if (!fprint_dbus_device_call_verify_start_finish(FPRINT_DBUS_DEVICE(obj), res, &state->error)) {
+	g_autoptr(GError) error = NULL;
+	gboolean ok = fprint_dbus_device_call_verify_start_finish(FPRINT_DBUS_DEVICE(obj), res, &error);
+	if (FPRINT_DBUS_DEVICE(obj) != state->device) {
+		return; // the session was reset meanwhile
+	}
+
+	if (!ok) {
+		report_error(state, "VerifyStart failed", error);
+		reset_session(state, "error");
 		return;
 	}
 
 	swaylock_log(LOG_DEBUG, "Verify started!");
 	state->started = TRUE;
+	state->failures = 0;
 }
 
 static void proxy_signal_cb(GDBusProxy	*proxy,
@@ -173,65 +222,95 @@ static void start_verify(struct FingerprintState *state) {
 	 * sync version would cause the signals to be queued and only processed
 	 * after it returns.
 	 */
+	state->started = state->completed = state->match = FALSE;
 	fprint_dbus_device_call_verify_start(state->device, "any", NULL,
 										 verify_started_cb,
 										 state);
+}
 
-	/* Wait for verify start while discarding any VerifyStatus signals */
-	while (!state->started && !state->error) {
-		g_main_context_iteration(NULL, TRUE);
+static void claimed_cb(GObject *obj, GAsyncResult *res, gpointer user_data) {
+	struct FingerprintState *state = user_data;
+	g_autoptr(GError) error = NULL;
+	gboolean ok = fprint_dbus_device_call_claim_finish(FPRINT_DBUS_DEVICE(obj), res, &error);
+	if (FPRINT_DBUS_DEVICE(obj) != state->device) {
+		return; // the session was reset meanwhile
 	}
 
-	if (state->error) {
-		swaylock_log(LOG_ERROR, "VerifyStart failed: %s", state->error->message);
-		display_message(state, "Fingerprint error");
-		g_clear_error(&state->error);
+	if (!ok) {
+		// we need to wait while device can be claimed
+		swaylock_log(LOG_DEBUG, "failed to claim the device: %s(%d)", error->message, error->code);
+		close_device(state);
 		return;
+	}
+
+	swaylock_log(LOG_DEBUG, "FPrint device opened");
+	start_verify(state);
+}
+
+static void prepare_for_sleep_cb(GDBusConnection *connection, const gchar *sender_name,
+		const gchar *object_path, const gchar *interface_name, const gchar *signal_name,
+		GVariant *parameters, gpointer user_data) {
+	gboolean sleeping = TRUE;
+	if (g_variant_is_of_type(parameters, G_VARIANT_TYPE("(b)"))) {
+		g_variant_get(parameters, "(b)", &sleeping);
+	}
+	if (!sleeping) {
+		reset_session(user_data, "resume");
 	}
 }
 
-static void release_callback(GObject *source_object, GAsyncResult *res,
-							 gpointer user_data) {
+static void fprintd_vanished_cb(GDBusConnection *connection, const gchar *name,
+		gpointer user_data) {
+	reset_session(user_data, "fprintd restarted");
 }
 
 void fingerprint_init(struct FingerprintState *fingerprint_state,
 					  struct swaylock_state *swaylock_state) {
 	memset(fingerprint_state, 0, sizeof(struct FingerprintState));
 	fingerprint_state->sw_state = swaylock_state;
-	create_manager(fingerprint_state);
-	if(fingerprint_state->manager == NULL || fingerprint_state->connection == NULL) {
+	g_autoptr(GError) error = NULL;
+	fingerprint_state->connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+	if (fingerprint_state->connection == NULL) {
+		report_error(fingerprint_state, "Failed to connect to system bus", error);
 		return;
 	}
+
+	// The sensor can re-enumerate during sleep, which ends the verification silently
+	g_dbus_connection_signal_subscribe(fingerprint_state->connection,
+		"org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
+		"/org/freedesktop/login1", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+		prepare_for_sleep_cb, fingerprint_state, NULL);
+	g_bus_watch_name_on_connection(fingerprint_state->connection, "net.reactivated.Fprint",
+		G_BUS_NAME_WATCHER_FLAGS_NONE, NULL, fprintd_vanished_cb, fingerprint_state, NULL);
 }
 
 int fingerprint_verify(struct FingerprintState *fingerprint_state) {
 	/* VerifyStatus signals are processing, do not wait for completion. */
 	g_main_context_iteration (NULL, FALSE);
-	if (fingerprint_state->manager == NULL ||
-		fingerprint_state->connection == NULL) {
+	if (fingerprint_state->connection == NULL) {
 		return false;
 	}
 
 	if (fingerprint_state->device == NULL) {
-		open_device(fingerprint_state);
-		if (fingerprint_state->device == NULL) {
+		if (g_get_monotonic_time() < fingerprint_state->next_open) {
 			return false;
 		}
-
-		g_signal_connect (fingerprint_state->device, "g-signal", G_CALLBACK (proxy_signal_cb),
-						  fingerprint_state);
-		start_verify(fingerprint_state);
+		if (fingerprint_state->manager == NULL) {
+			create_manager(fingerprint_state);
+		}
+		if (fingerprint_state->manager != NULL) {
+			open_device(fingerprint_state);
+		}
+		// Counted from the end, as the calls above can block until they time out
+		fingerprint_state->next_open = g_get_monotonic_time() + RETRY_INTERVAL_US;
+		return false;
 	}
-
-
 
 	if (!fingerprint_state->completed) {
 		return false;
 	}
 
 	if (!fingerprint_state->match) {
-		fingerprint_state->completed = 0;
-		fingerprint_state->match = 0;
 		start_verify(fingerprint_state);
 		return false;
 	}
@@ -240,12 +319,5 @@ int fingerprint_verify(struct FingerprintState *fingerprint_state) {
 }
 
 void fingerprint_deinit(struct FingerprintState *fingerprint_state) {
-	if (!fingerprint_state->device) {
-		return;
-	}
-
-	g_signal_handlers_disconnect_by_func(fingerprint_state->device, proxy_signal_cb,
-										 fingerprint_state);
-	fprint_dbus_device_call_release(fingerprint_state->device, NULL, release_callback, NULL);
-	fingerprint_state->device = NULL;
+	close_device(fingerprint_state);
 }
