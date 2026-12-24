@@ -105,14 +105,10 @@ static void reset_session(struct FingerprintState *state, const char *reason) {
 	close_device(state);
 }
 
-static void open_device(struct FingerprintState *state) {
+// Claims the next of state->paths, claimed_cb() moves on to the one after it
+static void claim_next_device(struct FingerprintState *state) {
 	g_autoptr(GError) error = NULL;
-	g_autofree char *path = NULL;
-	if (!fprint_dbus_manager_call_get_default_device_sync(state->manager, &path, NULL, &error)) {
-		report_error(state, "Impossible to verify", error);
-		return;
-	}
-
+	const char *path = state->paths[state->next_path++];
 	swaylock_log(LOG_DEBUG, "Fingerprint: using device %s", path);
 	state->device = fprint_dbus_device_proxy_new_sync(
 		state->connection,
@@ -128,6 +124,32 @@ static void open_device(struct FingerprintState *state) {
 	g_signal_connect(state->device, "g-signal", G_CALLBACK(proxy_signal_cb), state);
 	// Claiming opens the sensor, which can take long: do not wait for it
 	fprint_dbus_device_call_claim(state->device, "", NULL, claimed_cb, state);
+}
+
+static void open_device(struct FingerprintState *state) {
+	g_autoptr(GError) error = NULL;
+	g_autofree char *default_path = NULL;
+	if (!fprint_dbus_manager_call_get_default_device_sync(state->manager, &default_path, NULL, &error)) {
+		report_error(state, "Impossible to verify", error);
+		return;
+	}
+
+	// fprintd can keep a sensor that re-enumerated while claimed as a stale
+	// device, even as the default one, next to the new one. That one cannot be
+	// claimed again, so the others are tried after the default device.
+	g_auto(GStrv) all = NULL;
+	fprint_dbus_manager_call_get_devices_sync(state->manager, &all, NULL, NULL);
+	g_autoptr(GStrvBuilder) paths = g_strv_builder_new();
+	g_strv_builder_add(paths, default_path);
+	for (char **path = all; path != NULL && *path != NULL; path++) {
+		if (!g_str_equal(*path, default_path)) {
+			g_strv_builder_add(paths, *path);
+		}
+	}
+	g_strfreev(state->paths);
+	state->paths = g_strv_builder_end(paths);
+	state->next_path = 0;
+	claim_next_device(state);
 }
 
 static void verify_result(GObject *object, const char *result, gboolean done, void *user_data) {
@@ -243,7 +265,13 @@ static void claimed_cb(GObject *obj, GAsyncResult *res, gpointer user_data) {
 	if (!ok) {
 		// we need to wait while device can be claimed
 		swaylock_log(LOG_DEBUG, "failed to claim the device: %s(%d)", error->message, error->code);
-		close_device(state);
+		if (state->paths[state->next_path] == NULL) {
+			close_device(state);
+			return;
+		}
+		g_signal_handlers_disconnect_by_func(state->device, proxy_signal_cb, state);
+		g_clear_object(&state->device);
+		claim_next_device(state);
 		return;
 	}
 
@@ -258,9 +286,12 @@ static void prepare_for_sleep_cb(GDBusConnection *connection, const gchar *sende
 	if (g_variant_is_of_type(parameters, G_VARIANT_TYPE("(b)"))) {
 		g_variant_get(parameters, "(b)", &sleeping);
 	}
-	if (!sleeping) {
-		reset_session(user_data, "resume");
-	}
+	// Released before the sleep too, as fprintd keeps a sensor that leaves the
+	// bus while claimed as a stale device. That signal can come too late or not
+	// at all, so the session is reset again on resume.
+	struct FingerprintState *state = user_data;
+	state->sleeping = sleeping;
+	reset_session(state, sleeping ? "sleep" : "resume");
 }
 
 static void fprintd_vanished_cb(GDBusConnection *connection, const gchar *name,
@@ -296,7 +327,7 @@ int fingerprint_verify(struct FingerprintState *fingerprint_state) {
 	}
 
 	if (fingerprint_state->device == NULL) {
-		if (g_get_monotonic_time() < fingerprint_state->next_open) {
+		if (fingerprint_state->sleeping || g_get_monotonic_time() < fingerprint_state->next_open) {
 			return false;
 		}
 		if (fingerprint_state->manager == NULL) {
