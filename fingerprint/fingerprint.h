@@ -28,6 +28,9 @@ struct FingerprintState {
 	gboolean match;
 	int failures; // errors since the last successful VerifyStart
 	gint64 next_open; // monotonic time in us, limits the rate of retries
+	gboolean sleeping; // between PrepareForSleep(true) and (false): no session
+	char **paths; // devices of the current attempt to open one, the default first
+	int next_path;
 
 	char status[128];
 
